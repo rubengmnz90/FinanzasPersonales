@@ -462,3 +462,17 @@ describe('create_plan / clone_plan / adjust_plan_percent', () => {
 });
 
 void withTx;
+
+describe('rollover de año', () => {
+  it('no arrastra valores manuales en 0 de "Otros gastos" y sí los manuales con monto', async () => {
+    const { rolloverYear } = await import('./rollover');
+    const s = await setup(a, 2045);
+    await setCell(ctx.db, a, s.otrosFin, 1, 0); // manual en 0
+    await setCell(ctx.db, a, s.otrosFin, 2, 70_000); // manual real
+    const { plan } = await rolloverYear(ctx.db, a, { fromPlanId: s.plan.id, toYear: 2046, name: `Rollover ${Math.random()}` });
+    const o = (await getPlanView(ctx.db, a, plan.id)).periods[0].items.find((i) => i.auto)!;
+    expect(o.overrides[0]).toBe(false);
+    expect(o.overrides[1]).toBe(true);
+    expect(o.cells[1]).toBe(70_000);
+  });
+});
