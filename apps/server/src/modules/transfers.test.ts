@@ -244,6 +244,27 @@ describe('reporte de sanidad', () => {
   });
 });
 
+describe('devolución al ahorro con persona', () => {
+  it('descuenta de lo pendiente de la persona, no usa la cuenta de origen y nunca deja negativo', async () => {
+    const { savingsOverview } = await import('./ledgers/service');
+    const pend = async (p: string | null) => (await savingsOverview(ctx.db, u, ahorro)).people.find((x) => x.person === p)?.pending ?? 0;
+    const gnbPend = await pend('GNB');
+    await addEntry(ctx.db, u, ahorro, { date: '2026-12-01', concept: 'Préstamo', rawAmount: -300000, tag: 'temp_withdrawal', person: 'Zeta' });
+    const before = await bal(ahorro);
+    await createTransfer(ctx.db, u, { date: '2026-12-02', fromAccountId: gnb, toAccountId: ahorro, rawAmount: 100000, kind: 'repayment', person: 'Zeta' });
+    expect(await pend('Zeta')).toBe(200000);
+    expect((await bal(ahorro)).balance).toBe(before.balance + 100000);
+    // supera lo pendiente de la persona: se rechaza
+    await expect(createTransfer(ctx.db, u, { date: '2026-12-03', fromAccountId: gnb, toAccountId: ahorro, rawAmount: 200001, kind: 'repayment', person: 'zeta' })).rejects.toMatchObject({ code: 'REPAYMENT_EXCEEDS_PENDING' });
+    // sin persona: no se asigna el nombre de la cuenta de origen
+    await createTransfer(ctx.db, u, { date: '2026-12-03', fromAccountId: gnb, toAccountId: ahorro, rawAmount: 1000, kind: 'repayment' });
+    expect(await pend('GNB')).toBe(gnbPend);
+    expect(await pend('Zeta')).toBe(200000);
+    // la persona solo aplica a devoluciones
+    await expect(createTransfer(ctx.db, u, { date: '2026-12-03', fromAccountId: gnb, toAccountId: ahorro, rawAmount: 1, person: 'Zeta' })).rejects.toMatchObject({ code: 'PERSON_ONLY_REPAYMENT' });
+  });
+});
+
 describe('plata del ahorro prestada a terceros', () => {
   it('prestar a una persona, cobrarle al banco y devolver al ahorro', async () => {
     const charlie = (await createAccount(ctx.db, u, { type: 'receivable', name: 'Charlie' })).id;

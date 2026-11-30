@@ -422,14 +422,14 @@ export function createMcpServer(ctx: McpCtx): McpServer {
   tool(
     'add_transfer',
     'finanzas:write',
-    'Mueve plata entre cuentas propias por nombre. Ejemplos: GNB → Ahorro Coomecipar con bucket "Ahorro" (pasar a ahorro); kind "loan" desde un ahorro hacia GNB o una tarjeta (préstamo del ahorro); kind "repayment" para devolver al ahorro; pago de tarjeta = GNB → Tarjeta GNB.',
-    { date: D.optional().describe('Por defecto hoy'), from: z.string().describe('Cuenta de origen'), to: z.string().describe('Cuenta de destino'), amount: Amt, kind: z.enum(['transfer', 'loan', 'repayment']).default('transfer'), bucket: z.string().optional().describe('Objetivo del ahorro: Ahorro, Aguinaldo, Vacaciones, Emma…'), useUntouchable: z.boolean().optional().describe('Solo si el usuario confirmó usar un objetivo intocable'), note: z.string().optional() },
+    'Mueve plata entre cuentas propias por nombre. Ejemplos: GNB → Ahorro Coomecipar con bucket "Ahorro" (pasar a ahorro); kind "loan" desde un ahorro hacia GNB o una tarjeta (préstamo del ahorro); kind "repayment" para devolver al ahorro (indica `person` para descontarlo de lo pendiente de esa persona; sin persona no se asigna ninguna y no puede superar lo pendiente del ahorro; lo pendiente nunca queda negativo); pago de tarjeta = GNB → Tarjeta GNB.',
+    { date: D.optional().describe('Por defecto hoy'), from: z.string().describe('Cuenta de origen'), to: z.string().describe('Cuenta de destino'), amount: Amt, kind: z.enum(['transfer', 'loan', 'repayment']).default('transfer'), bucket: z.string().optional().describe('Objetivo del ahorro: Ahorro, Aguinaldo, Vacaciones, Emma…'), person: z.string().optional().describe('Solo con kind "repayment": persona a la que se devuelve (Osky, Charlie…). Descuenta de lo que esa persona tiene pendiente; se rechaza si supera lo pendiente'), useUntouchable: z.boolean().optional().describe('Solo si el usuario confirmó usar un objetivo intocable'), note: z.string().optional() },
     async (a) => {
       const fromAccountId = await accountIdByName(db, userId, a.from);
       const toAccountId = await accountIdByName(db, userId, a.to);
       if (!fromAccountId) throw new NotFoundError(`cuenta "${a.from}" (usa list_accounts)`);
       if (!toAccountId) throw new NotFoundError(`cuenta "${a.to}" (usa list_accounts)`);
-      return createTransfer(db, userId, { date: a.date ?? new Date().toISOString().slice(0, 10), fromAccountId, toAccountId, rawAmount: a.amount, kind: a.kind, bucket: a.bucket ?? null, note: a.note ?? null, useUntouchable: a.useUntouchable });
+      return createTransfer(db, userId, { date: a.date ?? new Date().toISOString().slice(0, 10), fromAccountId, toAccountId, rawAmount: a.amount, kind: a.kind, bucket: a.bucket ?? null, person: a.person ?? null, note: a.note ?? null, useUntouchable: a.useUntouchable });
     },
   );
   tool('delete_transfer', 'finanzas:write', 'Elimina una transferencia (id de list_transactions). Úsalo solo si el usuario lo pidió.', { id: z.string().uuid() }, async (a) => {

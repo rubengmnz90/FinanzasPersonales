@@ -539,7 +539,7 @@ export async function savingsOverview(db: Queryable, userId: string, accountId: 
        SELECT x.date, x.seq, 'transfer', x.id,
               COALESCE(NULLIF(x.note,''), CASE x.kind WHEN 'loan' THEN 'Préstamo a ' || o.name WHEN 'repayment' THEN 'Devolución de ' || f.name
                 WHEN 'transfer' THEN CASE WHEN x.to_account_id=$1 THEN 'Desde ' || f.name ELSE 'Hacia ' || o.name END END),
-              CASE WHEN x.to_account_id=$1 THEN x.amount ELSE -x.amount END, NULL, x.bucket, NULL, x.kind,
+              CASE WHEN x.to_account_id=$1 THEN x.amount ELSE -x.amount END, NULL, x.bucket, x.person, x.kind,
               CASE WHEN x.to_account_id=$1 THEN f.name ELSE o.name END
          FROM transfers x JOIN accounts f ON f.id=x.from_account_id JOIN accounts o ON o.id=x.to_account_id
          WHERE x.from_account_id=$1 OR x.to_account_id=$1
@@ -560,7 +560,7 @@ export async function savingsOverview(db: Queryable, userId: string, accountId: 
       person = x.other;
     } else if (x.kind === 'repayment') {
       kind = 'return';
-      person = x.other;
+      person = x.person ?? null; // la persona indicada; nunca el nombre de la cuenta de origen
     } else kind = x.amount >= 0 ? 'deposit' : 'withdrawal';
     bal += Number(x.amount);
     moves.push({ key: `${x.source}:${x.id}`, source: x.source, id: x.id, date: x.date, kind, concept: x.concept, amount: Number(x.amount), bucket: x.bucket, person, balance: bal });

@@ -344,7 +344,7 @@ export function registerApiRoutes(app: FastifyInstance, db: Db): void {
   // ── transferencias entre cuentas (incluye pasar a ahorro y préstamos desde el ahorro) ──
   const trBody = z.object({
     date: D, fromAccountId: z.string().uuid(), toAccountId: z.string().uuid(), rawAmount: Amt,
-    kind: z.enum(['transfer', 'loan', 'repayment']).optional(), bucket: z.string().nullable().optional(), note: z.string().nullable().optional(),
+    kind: z.enum(['transfer', 'loan', 'repayment']).optional(), bucket: z.string().nullable().optional(), person: z.string().nullable().optional(), note: z.string().nullable().optional(),
     useUntouchable: z.boolean().optional(),
   });
   app.post('/api/transfers', async (req, reply) => reply.code(201).send(await createTransfer(db, uid(req), trBody.parse(req.body))));

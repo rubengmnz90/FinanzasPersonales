@@ -1,6 +1,6 @@
 import { parseAmount } from '@finanzas/shared';
 import { NotFoundError, ValidationError, type Queryable } from '../../db/client';
-import { getAccount } from '../ledgers/service';
+import { getAccount, savingsOverview } from '../ledgers/service';
 
 export type TransferKind = 'transfer' | 'loan' | 'repayment';
 
@@ -14,6 +14,8 @@ export interface Transfer {
   amount: number;
   kind: TransferKind;
   bucket: string | null;
+  /** Solo devoluciones: a quién se le devuelve (descuenta de lo que esa persona tiene pendiente). */
+  person: string | null;
   note: string | null;
 }
 
@@ -25,6 +27,8 @@ export interface TransferInput {
   kind?: TransferKind;
   /** Objetivo del ahorro (colchón, vacaciones, aguinaldo…) cuando el origen o el destino es un ahorro. */
   bucket?: string | null;
+  /** Solo en devoluciones al ahorro: la persona a la que se devuelve. Si no se indica, no se asume ninguna. */
+  person?: string | null;
   note?: string | null;
   /** Confirma que se usa plata de un objetivo intocable (Aguinaldo, Vacaciones…). */
   useUntouchable?: boolean;
@@ -41,6 +45,7 @@ export const mapTransfer = (r: any): Transfer => ({
   amount: r.amount,
   kind: r.kind,
   bucket: r.bucket,
+  person: r.person ?? null,
   note: r.note,
 });
 
@@ -50,7 +55,11 @@ const SELECT = `SELECT x.*, f.name AS from_name, o.name AS to_name FROM transfer
 async function validate(
   db: Queryable,
   userId: string,
-  i: Required<Pick<TransferInput, 'fromAccountId' | 'toAccountId'>> & { kind: TransferKind; bucket?: string | null; useUntouchable?: boolean },
+  i: Required<Pick<TransferInput, 'fromAccountId' | 'toAccountId'>> & {
+    kind: TransferKind; bucket?: string | null; useUntouchable?: boolean; person?: string | null; amount: number;
+    /** Al editar: la transferencia que se está modificando no cuenta como ya devuelta. */
+    excludeId?: string;
+  },
 ) {
   if (i.fromAccountId === i.toAccountId) throw new ValidationError('SAME_ACCOUNT', 'El origen y el destino deben ser distintos');
   const from = await getAccount(db, userId, i.fromAccountId);
@@ -61,6 +70,21 @@ async function validate(
     if (lock.rowCount) throw new ValidationError('BUCKET_UNTOUCHABLE', `"${i.bucket}" es intocable: confirma que quieres usarlo`);
   }
   if (i.kind === 'repayment' && to.type !== 'savings') throw new ValidationError('REPAYMENT_TO_SAVINGS', 'La devolución entra a una cuenta de ahorro');
+  if (i.person && i.kind !== 'repayment') throw new ValidationError('PERSON_ONLY_REPAYMENT', 'La persona solo se indica en una devolución al ahorro');
+  if (i.kind === 'repayment') await assertNotOverReturned(db, userId, i.toAccountId, i.person ?? null, i.amount, i.excludeId);
+}
+
+/** Lo pendiente nunca queda negativo: no se puede devolver más de lo que esa persona (o el ahorro, sin persona) debe. */
+async function assertNotOverReturned(db: Queryable, userId: string, savingsId: string, person: string | null, amount: number, excludeId?: string) {
+  const ov = await savingsOverview(db, userId, savingsId);
+  const rel = ov.moves.filter(
+    (m) => m.key !== `transfer:${excludeId}` && (m.kind === 'loan' || m.kind === 'return') && (!person || m.person?.toLowerCase() === person.toLowerCase()),
+  );
+  const pending = rel.reduce((s, m) => s - m.amount, 0);
+  if (amount > pending) {
+    const quien = person ? `${person} solo tiene pendiente` : 'Al ahorro solo le queda pendiente';
+    throw new ValidationError('REPAYMENT_EXCEEDS_PENDING', `${quien} ${Math.max(pending, 0)} y la devolución es de ${amount}: supera lo pendiente`);
+  }
 }
 
 export async function getTransfer(db: Queryable, userId: string, id: string): Promise<Transfer> {
@@ -73,11 +97,12 @@ export async function createTransfer(db: Queryable, userId: string, input: Trans
   const amount = parseAmount(input.rawAmount);
   if (!(amount > 0)) throw new ValidationError('AMOUNT_MUST_BE_POSITIVE', 'El monto debe ser mayor a cero');
   const kind = input.kind ?? 'transfer';
-  await validate(db, userId, { fromAccountId: input.fromAccountId, toAccountId: input.toAccountId, kind, bucket: input.bucket, useUntouchable: input.useUntouchable });
+  const person = input.person?.trim() || null;
+  await validate(db, userId, { fromAccountId: input.fromAccountId, toAccountId: input.toAccountId, kind, bucket: input.bucket, useUntouchable: input.useUntouchable, person, amount });
   const r = await db.query(
-    `INSERT INTO transfers(user_id,date,from_account_id,to_account_id,amount,kind,bucket,note,import_key)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
-    [userId, input.date, input.fromAccountId, input.toAccountId, amount, kind, input.bucket?.trim() || null, input.note ?? null, input.importKey ?? null],
+    `INSERT INTO transfers(user_id,date,from_account_id,to_account_id,amount,kind,bucket,person,note,import_key)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
+    [userId, input.date, input.fromAccountId, input.toAccountId, amount, kind, input.bucket?.trim() || null, person, input.note ?? null, input.importKey ?? null],
   );
   return getTransfer(db, userId, r.rows[0].id);
 }
@@ -91,14 +116,16 @@ export async function updateTransfer(db: Queryable, userId: string, id: string, 
     toAccountId: patch.toAccountId ?? cur.toAccountId,
     kind: patch.kind ?? cur.kind,
   };
-  await validate(db, userId, { ...next, bucket: patch.bucket === undefined ? cur.bucket : patch.bucket, useUntouchable: patch.useUntouchable });
+  const person = next.kind !== 'repayment' ? null : patch.person === undefined ? cur.person : patch.person?.trim() || null;
+  await validate(db, userId, { ...next, bucket: patch.bucket === undefined ? cur.bucket : patch.bucket, useUntouchable: patch.useUntouchable, person, amount, excludeId: id });
   await db.query(
-    `UPDATE transfers SET date=$3, from_account_id=$4, to_account_id=$5, amount=$6, kind=$7, bucket=$8, note=$9
+    `UPDATE transfers SET date=$3, from_account_id=$4, to_account_id=$5, amount=$6, kind=$7, bucket=$8, note=$9, person=$10
      WHERE id=$1 AND user_id=$2`,
     [
       id, userId, patch.date ?? cur.date, next.fromAccountId, next.toAccountId, amount, next.kind,
       patch.bucket === undefined ? cur.bucket : patch.bucket?.trim() || null,
       patch.note === undefined ? cur.note : patch.note,
+      person,
     ],
   );
   return getTransfer(db, userId, id);
