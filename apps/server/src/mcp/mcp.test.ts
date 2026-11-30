@@ -453,3 +453,155 @@ describe('herramientas MCP', () => {
     expect(r.status).toBe(401);
   });
 });
+
+describe('edición de planes por MCP', () => {
+  const planOf = async (c: Client, id: string) => (await call(c, 'get_plan', { planId: id })).json;
+  const nets = (p: any) => p.periods.flatMap((x: any) => x.totals.net) as number[];
+  const stripIds = (p: any) => JSON.parse(JSON.stringify(p));
+
+  async function seedPlan(userEmail: string) {
+    const uid = (await ctx.db.query('SELECT id FROM users WHERE email=$1', [userEmail])).rows[0].id as string;
+    const { createPlan, addItem, setCell, getPlanView } = await import('../modules/plans/service');
+    const plan = await createPlan(ctx.db, uid, { year: 2040 + Math.floor(Math.random() * 50), name: `MCP ${randomBytes(3).toString('hex')}`, periods: [{ label: 'Fin de mes', dayOfMonth: 30 }, { label: 'Quincena', dayOfMonth: 15 }] });
+    const v = await getPlanView(ctx.db, uid, plan.id);
+    const mk = async (period: string, kind: 'income' | 'expense', concept: string, amount: number, auto = false) => {
+      const id = await addItem(ctx.db, uid, plan.id, { periodId: period, kind, concept, autoSource: auto ? 'planned_expenses' : null });
+      if (!auto) for (let m = 1; m <= 12; m++) await setCell(ctx.db, uid, id, m, amount);
+      return id;
+    };
+    return {
+      uid, planId: plan.id,
+      hon: await mk(v.periods[0].id, 'income', 'Honorarios', 5_000_000),
+      alq: await mk(v.periods[0].id, 'expense', 'Alquiler', 1_000_000),
+      sup: await mk(v.periods[1].id, 'expense', 'Super', 800_000),
+      otros: await mk(v.periods[1].id, 'expense', 'Otros gastos', 0, true),
+    };
+  }
+
+  it('escenario completo solo por MCP: crear filas, compensar, simular, guardar, verificar y revertir', async () => {
+    const s = await seedPlan('a@test.io');
+    const { tokens } = await fullFlow(await webLogin('a@test.io', 'clave-a-12345'));
+    const c = await connect(tokens.access_token);
+    const initial = stripIds(await planOf(c, s.planId));
+    const initialNets = nets(initial);
+    expect(initialNets).toHaveLength(24);
+
+    const a1 = await call(c, 'add_plan_row', { planId: s.planId, period: 'Fin de mes', kind: 'expense', concept: 'Gasto A', values: [1, 2, 3, 4].map((month) => ({ month, value: 155500 })), dryRun: true });
+    expect(a1.json.saved).toBe(false);
+    expect(a1.json.net).toHaveLength(4);
+    const r1 = await call(c, 'add_plan_row', { planId: s.planId, period: 'Fin de mes', kind: 'expense', concept: 'Gasto A', values: [1, 2, 3, 4].map((month) => ({ month, value: 155500 })) });
+    expect(r1.json.itemId).toBeTruthy();
+    const r2 = await call(c, 'add_plan_row', { planId: s.planId, period: 'Quincena', kind: 'expense', concept: 'Gasto B', values: Array.from({ length: 12 }, (_, i) => ({ month: i + 1, value: 55000 })) });
+    expect(r2.isError).toBe(false);
+
+    const changes = [
+      ...[1, 2, 3, 4].map((month) => ({ itemId: s.alq, month, value: 1_000_000 - 155_500, expected: 1_000_000 })),
+      ...Array.from({ length: 12 }, (_, i) => ({ itemId: s.sup, month: i + 1, value: '=800000-55000', expected: 800_000 })),
+    ];
+    const sim = await call(c, 'set_plan_cells', { planId: s.planId, changes, dryRun: true });
+    expect(sim.json.saved).toBe(false);
+    expect(sim.json.net.every((n: any) => (n.period === 'Fin de mes' ? n.diff === 155500 : n.diff === 55000))).toBe(true);
+    expect(nets(await planOf(c, s.planId))).not.toEqual(initialNets); // la simulación no guardó nada
+
+    const saved = await call(c, 'set_plan_cells', { planId: s.planId, changes });
+    expect(saved.json.saved).toBe(true);
+    expect(saved.json.changes[0]).toMatchObject({ before: 1_000_000, after: 844_500 });
+    const after = await planOf(c, s.planId);
+    expect(nets(after)).toEqual(initialNets);
+    expect(after.periods[1].items.find((i: any) => i.id === s.sup).exprs[0]).toBe('=800000-55000');
+
+    // una sola acción por operación en el historial, y se deshacen en orden
+    const log = await call(c, 'list_audit_log', { limit: 5 });
+    expect(log.json.actions[0].txId).toBe(saved.json.txId);
+    for (const id of [saved.json.txId, r2.json.txId, r1.json.txId]) expect((await call(c, 'revert_audit_action', { txId: id })).isError).toBe(false);
+    expect(stripIds(await planOf(c, s.planId))).toEqual(initial);
+    await c.close();
+  });
+
+  it('errores claros: fórmula inválida, expected desactualizado, fila ajena, confirm requerido', async () => {
+    const s = await seedPlan('a@test.io');
+    const o = await seedPlan('b@test.io');
+    const { tokens } = await fullFlow(await webLogin('a@test.io', 'clave-a-12345'));
+    const c = await connect(tokens.access_token);
+    const bad = await call(c, 'set_plan_cells', { planId: s.planId, changes: [{ itemId: s.alq, month: 2, value: '=1+' }] });
+    expect(bad.isError).toBe(true);
+    expect(bad.text).toContain('FORMULA_INVALIDA');
+    expect(bad.text).toContain('Alquiler');
+    expect(bad.text).toContain('mes 2');
+    const stale = await call(c, 'set_plan_cells', { planId: s.planId, changes: [{ itemId: s.alq, month: 1, value: 1, expected: 5 }] });
+    expect(stale.text).toContain('EXPECTED_MISMATCH');
+    expect(stale.text).toContain('valor actual es 1000000');
+    const foreign = await call(c, 'set_plan_cells', { planId: s.planId, changes: [{ itemId: o.alq, month: 1, value: 1 }] });
+    expect(foreign.text).toContain('FILA_NO_ENCONTRADA');
+    const foreignPlan = await call(c, 'add_plan_row', { planId: o.planId, period: 'Fin de mes', kind: 'expense', concept: 'Hack' });
+    expect(foreignPlan.text).toContain('No encontrado');
+    expect((await call(c, 'delete_plan_row', { planId: s.planId, itemId: s.alq })).text).toContain('CONFIRM_REQUIRED');
+    expect((await planOf(c, s.planId)).periods[0].items.find((i: any) => i.id === s.alq).cells[0]).toBe(1_000_000);
+    await c.close();
+  });
+
+  it('un token de solo lectura no puede usar ninguna herramienta de edición de planes', async () => {
+    const s = await seedPlan('a@test.io');
+    const { tokens } = await fullFlow(await webLogin('a@test.io', 'clave-a-12345'), ['finanzas:read']);
+    const c = await connect(tokens.access_token);
+    const calls: [string, Record<string, unknown>][] = [
+      ['set_plan_cells', { planId: s.planId, changes: [{ itemId: s.alq, month: 1, value: 1 }] }],
+      ['add_plan_row', { planId: s.planId, period: 'Fin de mes', kind: 'expense', concept: 'X' }],
+      ['clear_plan_override', { planId: s.planId, itemId: s.otros, months: [1] }],
+      ['update_plan_row', { planId: s.planId, itemId: s.alq, concept: 'Y' }],
+      ['delete_plan_row', { planId: s.planId, itemId: s.alq, confirm: true }],
+      ['update_planned_expense', { id: s.alq, amount: 1 }],
+      ['delete_planned_expense', { id: s.alq, confirm: true }],
+      ['create_plan', { year: 2099, name: 'Z', periods: [{ label: 'A', dayOfMonth: 1 }] }],
+      ['clone_plan', { planId: s.planId, name: 'Z' }],
+      ['adjust_plan_percent', { planId: s.planId, pct: 5 }],
+    ];
+    for (const [name, args] of calls) {
+      const r = await call(c, name, args);
+      expect(r.isError, name).toBe(true);
+      expect(r.text, name).toContain('finanzas:write');
+    }
+    expect((await planOf(c, s.planId)).periods[0].items.find((i: any) => i.id === s.alq).cells[0]).toBe(1_000_000);
+    await c.close();
+  });
+
+  it('CRUD completo: crear plan, agregar fila, editar, reordenar, ajustar, clonar, borrar y gastos puntuales', async () => {
+    const { tokens } = await fullFlow(await webLogin('a@test.io', 'clave-a-12345'));
+    const c = await connect(tokens.access_token);
+    const created = await call(c, 'create_plan', { year: 2088, name: 'CRUD', periods: [{ label: 'Fin de mes', dayOfMonth: 30 }, { label: 'Quincena', dayOfMonth: 15 }] });
+    const planId = created.json.plan.id as string;
+    const row = await call(c, 'add_plan_row', { planId, period: 'Quincena', kind: 'expense', concept: 'Gym', values: [{ month: 1, value: 100000 }] });
+    const itemId = row.json.itemId as string;
+    expect((await call(c, 'set_plan_cells', { planId, changes: [{ itemId, month: 2, value: 120000 }] })).json.saved).toBe(true);
+    expect((await call(c, 'update_plan_row', { planId, itemId, concept: 'Gimnasio' })).json.saved).toBe(true);
+    expect((await call(c, 'adjust_plan_percent', { planId, pct: 10, months: [1, 2] })).json.changes).toHaveLength(2);
+    let plan = await planOf(c, planId);
+    expect(plan.periods[1].items[0]).toMatchObject({ concept: 'Gimnasio', cells: expect.arrayContaining([110000, 132000]) });
+    const clone = await call(c, 'clone_plan', { planId, name: 'CRUD copia' });
+    expect(clone.json.rows).toBe(1);
+    expect((await call(c, 'delete_plan_row', { planId, itemId, confirm: true })).json.saved).toBe(true);
+    plan = await planOf(c, planId);
+    expect(plan.periods[1].items).toHaveLength(0);
+    // gastos puntuales: crear (add_planned_expense), editar y borrar
+    const pe = await call(c, 'add_planned_expense', { concept: 'Dentista', amount: 300000, period: 'Quincena', dueDate: '2088-03-15' });
+    const upd = await call(c, 'update_planned_expense', { id: pe.json.id, amount: 350000, dryRun: true });
+    expect(upd.json.saved).toBe(false);
+    expect((await call(c, 'update_planned_expense', { id: pe.json.id, amount: 350000 })).json.expense.after.amount).toBe(350000);
+    expect((await call(c, 'delete_planned_expense', { id: pe.json.id, confirm: true })).json.saved).toBe(true);
+    expect((await call(c, 'list_planned_expenses', {})).json.some((x: any) => x.id === pe.json.id)).toBe(false);
+    await c.close();
+  });
+
+  it('las herramientas nuevas están publicadas con descripción que pide simular y confirmar', async () => {
+    const { tokens } = await fullFlow(await webLogin('a@test.io', 'clave-a-12345'));
+    const c = await connect(tokens.access_token);
+    const tools = (await c.listTools()).tools;
+    for (const n of ['set_plan_cells', 'add_plan_row', 'clear_plan_override', 'update_planned_expense', 'delete_planned_expense', 'update_plan_row', 'delete_plan_row', 'create_plan', 'clone_plan', 'adjust_plan_percent']) {
+      const t = tools.find((x) => x.name === n);
+      expect(t, n).toBeTruthy();
+      expect(t!.description, n).toContain('dryRun');
+      expect(t!.description, n).toContain('finanzas:write');
+    }
+    await c.close();
+  });
+});

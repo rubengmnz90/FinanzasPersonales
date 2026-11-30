@@ -65,8 +65,17 @@ export async function createPlan(
   userId: string,
   input: { year: number; name: string; periods: { label: string; dayOfMonth: number }[]; importKey?: string },
 ): Promise<Plan> {
+  return withTx(db, (tx) => createPlanIn(tx, userId, input));
+}
+
+/** Igual que createPlan pero dentro de una transacción ya abierta. */
+export async function createPlanIn(
+  tx: Queryable,
+  userId: string,
+  input: { year: number; name: string; periods: { label: string; dayOfMonth: number }[]; importKey?: string },
+): Promise<Plan> {
   if (!input.periods.length) throw new ValidationError('NO_PERIODS', 'Un plan necesita al menos un cobro');
-  return withTx(db, async (tx) => {
+  {
     const r = await tx.query(
       'INSERT INTO plans(user_id,year,name,import_key) VALUES ($1,$2,$3,$4) RETURNING *',
       [userId, input.year, input.name, input.importKey ?? null],
@@ -82,7 +91,7 @@ export async function createPlan(
       ]);
     }
     return plan;
-  });
+  }
 }
 
 export async function addItem(
@@ -117,6 +126,13 @@ export async function removeItem(db: Queryable, userId: string, itemId: string):
   await db.query('DELETE FROM plan_items WHERE id=$1', [itemId]);
 }
 
+/** Lo que se escribe en una celda: el monto resultante y, si era una fórmula, el texto original. */
+export function parseCellInput(rawInput: string | number): { amount: number; expr: string | null } {
+  const amount = parseAmount(rawInput);
+  const expr = typeof rawInput === 'string' && /[=+\-*/()]/.test(rawInput.trim().replace(/^-/, '')) ? rawInput.trim() : null;
+  return { amount, expr };
+}
+
 export async function setCell(
   db: Queryable,
   userId: string,
@@ -126,8 +142,7 @@ export async function setCell(
 ): Promise<number> {
   const item = await ownItem(db, userId, itemId);
   if (month < 1 || month > 12) throw new ValidationError('BAD_MONTH');
-  const amount = parseAmount(rawInput);
-  const expr = typeof rawInput === 'string' && /[=+\-*/()]/.test(rawInput.trim().replace(/^-/, '')) ? rawInput.trim() : null;
+  const { amount, expr } = parseCellInput(rawInput);
   // En filas automáticas, escribir una celda crea un valor manual que pisa al calculado.
   await db.query('UPDATE plan_cells SET amount=$3, amount_expr=$4, is_override=$5 WHERE item_id=$1 AND month=$2', [
     itemId,
@@ -248,8 +263,18 @@ export async function clonePlan(
   planId: string,
   input: { name: string; year?: number },
 ): Promise<Plan> {
-  const src = await ownPlan(db, userId, planId);
-  return withTx(db, async (tx) => {
+  return withTx(db, (tx) => clonePlanIn(tx, userId, planId, input));
+}
+
+/** Igual que clonePlan pero dentro de una transacción ya abierta. */
+export async function clonePlanIn(
+  tx: Queryable,
+  userId: string,
+  planId: string,
+  input: { name: string; year?: number },
+): Promise<Plan> {
+  const src = await ownPlan(tx, userId, planId);
+  {
     const np = mapPlan(
       (await tx.query('INSERT INTO plans(user_id,year,name) VALUES ($1,$2,$3) RETURNING *', [
         userId,
@@ -277,7 +302,7 @@ export async function clonePlan(
       );
     }
     return np;
-  });
+  }
 }
 
 export async function comparePlans(

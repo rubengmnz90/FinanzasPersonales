@@ -13,6 +13,9 @@ import { listAudit, revertAction } from '../modules/audit/service';
 import { auditCtx } from '../db/context';
 import { createLoan, listLoans, payInstallment, unpayInstallment } from '../modules/loans/service';
 import { executePlan, previewExecution } from '../modules/plans/execution';
+import { addPlanRow, adjustPlanPercent, clearPlanOverride, deletePlanRow, setPlanCells, updatePlanRow } from '../modules/plans/edit';
+import { clonePlanTool, createPlanTool } from '../modules/plans/lifecycle';
+import { deletePlannedExpenseTool, updatePlannedExpenseTool } from '../modules/planned-expenses/edit';
 import { healthReport } from '../modules/summary/health';
 import { adviceReport } from '../modules/summary/advice';
 import { addSplitItem, createSplit, getSplit, listSplits } from '../modules/splits/service';
@@ -293,6 +296,91 @@ export function createMcpServer(ctx: McpCtx): McpServer {
       if (!id) throw new NotFoundError('plan');
       return getPlanView(db, userId, id);
     },
+  );
+
+  // ───────────── Edición de planes (siempre: simular con dryRun, confirmar con el usuario y recién guardar) ─────────────
+  const CellValue = z.union([z.number().int(), z.string()]).describe('Entero en guaraníes (155500) o fórmula como "=883114-223313"');
+  const DryRun = z.boolean().optional().describe('true = simula: no guarda nada y devuelve el efecto en el neto de cada cobro y mes');
+  const Confirm = z.boolean().optional().describe('Debe ser true para guardar; con dryRun puede omitirse');
+  const EDIT_RULES = ' Es atómico (todo o nada) y queda como UNA acción en el historial (se deshace entera con revert_audit_action usando el txId de la respuesta). Primero llámalo con dryRun: true, muestra al usuario el efecto en el neto por cobro y mes, y guarda (dryRun omitido) solo cuando el usuario lo confirme. Identifica las filas siempre por id (get_plan): hay filas con el mismo nombre.';
+
+  tool(
+    'set_plan_cells',
+    'finanzas:write',
+    'Cambia el monto de varias celdas de un plan (de una o varias filas y meses) en una sola operación. Úsalo para ajustar presupuesto mes a mes, p. ej. bajar unas filas para compensar otra nueva. `value` es un entero o una fórmula (se conserva la expresión). `expected` (opcional) es el valor actual que crees que tiene la celda: si alguno no coincide se rechaza todo e informa el actual. En la fila automática "Otros gastos", escribir una celda crea un valor manual que pisa al calculado (para volver al calculado usa clear_plan_override).' + EDIT_RULES,
+    {
+      planId: z.string().uuid(),
+      changes: z.array(z.object({ itemId: z.string().uuid(), month: z.number().int().min(1).max(12), value: CellValue, expected: z.number().int().optional() })).min(1).max(500),
+      dryRun: DryRun,
+    },
+    (a) => setPlanCells(db, userId, a.planId, a.changes, a.dryRun),
+  );
+  tool(
+    'add_plan_row',
+    'finanzas:write',
+    'Crea una fila nueva (gasto o ingreso) en un cobro de un plan, con sus montos por mes, y devuelve su itemId. Úsalo para agregar un gasto mensual recurrente al presupuesto (no un gasto puntual con fecha: para eso add_planned_expense). `period` es la etiqueta del cobro ("Fin de mes", "Quincena") o su id. `values` lista solo los meses con monto (los demás quedan en 0). Si ya hay una fila con ese concepto en el cobro se rechaza, salvo allowDuplicate: true.' + EDIT_RULES,
+    {
+      planId: z.string().uuid(), period: z.string().min(1), kind: z.enum(['income', 'expense']), concept: z.string().min(1),
+      values: z.array(z.object({ month: z.number().int().min(1).max(12), value: CellValue })).max(12).optional(),
+      allowDuplicate: z.boolean().optional(), dryRun: DryRun,
+    },
+    (a) => addPlanRow(db, userId, a.planId, { period: a.period, kind: a.kind, concept: a.concept, values: a.values, allowDuplicate: a.allowDuplicate }, a.dryRun),
+  );
+  tool(
+    'clear_plan_override',
+    'finanzas:write',
+    'Quita el valor manual de una fila automática ("Otros gastos", marcada en naranja en la web) en los meses indicados y vuelve al valor calculado con los gastos puntuales. Úsalo cuando un gasto puntual agregado no se refleja en el neto porque la celda tiene un valor manual (overrides = true). Solo aplica a filas con auto = "planned_expenses".' + EDIT_RULES,
+    { planId: z.string().uuid(), itemId: z.string().uuid(), months: z.array(z.number().int().min(1).max(12)).min(1).max(12), dryRun: DryRun },
+    (a) => clearPlanOverride(db, userId, a.planId, a.itemId, a.months, a.dryRun),
+  );
+  tool(
+    'update_plan_row',
+    'finanzas:write',
+    'Renombra una fila del plan (concept) y/o la mueve de lugar (position: índice desde 0 entre las filas de su mismo cobro y tipo). No cambia montos. La fila automática no se renombra.' + EDIT_RULES,
+    { planId: z.string().uuid(), itemId: z.string().uuid(), concept: z.string().min(1).optional(), position: z.number().int().min(0).optional(), dryRun: DryRun },
+    (a) => updatePlanRow(db, userId, a.planId, { itemId: a.itemId, concept: a.concept, position: a.position }, a.dryRun),
+  );
+  tool(
+    'delete_plan_row',
+    'finanzas:write',
+    'Borra una fila del plan con todos sus montos. Requiere confirm: true. No borra movimientos del flujo: las líneas que ya se ejecutaron quedan (la respuesta avisa cuántas eran). La fila automática "Otros gastos" no se puede borrar. Se puede deshacer con revert_audit_action.' + EDIT_RULES,
+    { planId: z.string().uuid(), itemId: z.string().uuid(), confirm: Confirm, dryRun: DryRun },
+    (a) => deletePlanRow(db, userId, a.planId, a.itemId, { confirm: a.confirm, dryRun: a.dryRun }),
+  );
+  tool(
+    'update_planned_expense',
+    'finanzas:write',
+    'Edita un gasto puntual todavía no realizado: concepto, monto, fecha de pago (dueDate) y/o cobro (period). Muestra cómo cambia el neto de los planes de su año (la fila "Otros gastos" suma estos gastos, salvo que tenga valor manual). No sirve para gastos ya realizados ni cuotas de préstamos.' + EDIT_RULES,
+    { id: z.string().uuid(), concept: z.string().min(1).optional(), amount: Amt.optional(), dueDate: D.optional(), period: z.string().optional().describe('Etiqueta del cobro: "Quincena" o "Fin de mes"'), dryRun: DryRun },
+    (a) => updatePlannedExpenseTool(db, userId, a.id, { concept: a.concept, amount: a.amount, dueDate: a.dueDate, period: a.period }, a.dryRun),
+  );
+  tool(
+    'delete_planned_expense',
+    'finanzas:write',
+    'Borra un gasto puntual todavía no realizado. Requiere confirm: true. No sirve para gastos ya realizados ni cuotas de préstamos. Se puede deshacer con revert_audit_action.' + EDIT_RULES,
+    { id: z.string().uuid(), confirm: Confirm, dryRun: DryRun },
+    (a) => deletePlannedExpenseTool(db, userId, a.id, { confirm: a.confirm, dryRun: a.dryRun }),
+  );
+  tool(
+    'create_plan',
+    'finanzas:write',
+    'Crea un plan (proyección) vacío para un año, con sus cobros (p. ej. Fin de mes día 30 y Quincena día 15). Para partir de uno existente usa clone_plan. Falla si ya hay un plan con ese nombre y año.' + EDIT_RULES,
+    { year: z.number().int().min(2000).max(2100), name: z.string().min(1), periods: z.array(z.object({ label: z.string().min(1), dayOfMonth: z.number().int().min(1).max(31) })).min(1).max(6), dryRun: DryRun },
+    (a) => createPlanTool(db, userId, { year: a.year, name: a.name, periods: a.periods }, a.dryRun),
+  );
+  tool(
+    'clone_plan',
+    'finanzas:write',
+    'Copia un plan completo (cobros, filas, montos y fórmulas) con otro nombre y, opcionalmente, otro año. No copia los gastos puntuales. Avisa si se copiaron valores manuales de "Otros gastos".' + EDIT_RULES,
+    { planId: z.string().uuid(), name: z.string().min(1), year: z.number().int().min(2000).max(2100).optional(), dryRun: DryRun },
+    (a) => clonePlanTool(db, userId, a.planId, { name: a.name, year: a.year }, a.dryRun),
+  );
+  tool(
+    'adjust_plan_percent',
+    'finanzas:write',
+    'Sube o baja un porcentaje los montos de un plan: de todas las filas (menos la automática) o solo de `itemIds`, en todos los meses o solo en `months`. pct = 10 sube 10%, -5 baja 5%. Redondea al guaraní, no baja de 0 y reemplaza las fórmulas de esas celdas por el monto resultante.' + EDIT_RULES,
+    { planId: z.string().uuid(), pct: z.number().gt(-100).max(1000), itemIds: z.array(z.string().uuid()).optional(), months: z.array(z.number().int().min(1).max(12)).optional(), dryRun: DryRun },
+    (a) => adjustPlanPercent(db, userId, a.planId, { pct: a.pct, itemIds: a.itemIds, months: a.months }, a.dryRun),
   );
 
   tool('compare_plans', 'finanzas:read', 'Compara el neto mensual de dos planes.', { planA: z.string().uuid(), planB: z.string().uuid() }, (a) => comparePlans(db, userId, a.planA, a.planB));
